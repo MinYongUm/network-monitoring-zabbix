@@ -1,0 +1,29 @@
+# =============================================================================
+# network-monitoring-zabbix / Dockerfile.zabbix-server
+#
+# 목적: Zabbix Server 공식 이미지에 Python3 추가
+#
+# 사유:
+#   - External Check 방식으로 ACI APIC REST API 수집
+#   - aci_externalcheck.py 실행 시 Python3 + requests 필요
+#   - 공식 zabbix-server-pgsql:7.0 이미지는 Alpine 기반, Python 미포함
+#
+# 포함 패키지:
+#   - python3       : 스크립트 런타임
+#   - py3-requests  : APIC REST API HTTP 호출
+#   - py3-urllib3   : requests 의존성 (SSL 검증 비활성화 지원)
+# =============================================================================
+
+FROM zabbix/zabbix-server-pgsql:7.0-alpine-latest
+
+USER root
+
+RUN apk add --no-cache \
+    python3 \
+    py3-requests \
+    py3-urllib3
+
+# External Check 스크립트 실행 권한 확인용 (빌드 시 검증)
+RUN python3 --version
+
+USER zabbix

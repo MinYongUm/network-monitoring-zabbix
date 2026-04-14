@@ -1,0 +1,173 @@
+# =============================================================================
+# network-monitoring-zabbix / docker-compose.yml
+#
+# 목적: Zabbix 기반 네트워크 모니터링 스택 전체 구성 정의
+#
+# 서비스 구성:
+#   postgres       : Zabbix 메트릭 저장소 (PostgreSQL 15)
+#   zabbix-server  : Zabbix 서버 (External Check + SNMP 폴링)
+#   zabbix-web     : Zabbix Web UI (Nginx + PHP-FPM)
+#   grafana        : 대시보드 시각화 (alexanderzobnin-zabbix-app 플러그인)
+#
+# 포트:
+#   8080  : Zabbix Web UI
+#   3001  : Grafana (TIG 프로젝트의 3000과 공존 가능)
+#   10051 : Zabbix Server (Agent2 접속 포트, 외부 Agent2 연결 시 필요)
+#
+# 환경변수:
+#   .env 파일 참조 (.env.example 복사 후 실제 값 입력)
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL
+  #
+  # Zabbix Server 의 백엔드 데이터베이스
+  # 수집 메트릭, 이벤트, 알림 이력 저장
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:15-alpine
+    container_name: zabbix-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    networks:
+      - zabbix-net
+
+
+  # ---------------------------------------------------------------------------
+  # Zabbix Server
+  #
+  # - SNMP 폴링 (Cisco IOS / NX-OS)
+  # - External Check (ACI APIC REST API → aci_externalcheck.py)
+  # - Passive Agent2 폴링 (EVE-NG 홈 서버)
+  # - 트리거 평가 / 알림 발송
+  #
+  # 커스텀 이미지 사용 이유:
+  #   공식 이미지에 Python 미포함 → External Check 스크립트 실행 불가
+  #   Dockerfile.zabbix-server 에서 python3 + py3-requests 추가 설치
+  #
+  # 마운트 경로:
+  #   externalscripts  : External Check 방식 스크립트 (ACI 수집)
+  #   alertscripts     : 알림 스크립트 (Slack 등)
+  # ---------------------------------------------------------------------------
+  zabbix-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.zabbix-server
+    container_name: zabbix-server
+    environment:
+      # PostgreSQL 접속 정보
+      DB_SERVER_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      # Zabbix Server 동작 설정
+      ZBX_STARTPOLLERS: 5
+      ZBX_STARTSNMPPOLLERS: 3
+      ZBX_EXTERNALSCRIPTS: /usr/lib/zabbix/externalscripts
+      # ACI 접속 정보 (aci_externalcheck.py 에서 환경변수로 참조)
+      APIC_URL: ${APIC_URL}
+      APIC_USERNAME: ${APIC_USERNAME}
+      APIC_PASSWORD: ${APIC_PASSWORD}
+      # SNMPv3 크리덴셜 (Zabbix 템플릿 매크로와 별도로 스크립트에서 참조 가능)
+      SNMP_AUTH_USERNAME: ${SNMP_AUTH_USERNAME}
+      SNMP_AUTH_PASSWORD: ${SNMP_AUTH_PASSWORD}
+      SNMP_PRIV_PASSWORD: ${SNMP_PRIV_PASSWORD}
+      SNMP_COMMUNITY: ${SNMP_COMMUNITY}
+    volumes:
+      - ./zabbix/scripts:/usr/lib/zabbix/externalscripts:ro
+      - ./zabbix/alertscripts:/usr/lib/zabbix/alertscripts:ro
+      - zabbix_server_data:/var/lib/zabbix
+    ports:
+      - "10051:10051"
+    depends_on:
+      - postgres
+    restart: unless-stopped
+    networks:
+      - zabbix-net
+
+
+  # ---------------------------------------------------------------------------
+  # Zabbix Web UI
+  #
+  # Nginx + PHP-FPM 기반 Zabbix 웹 인터페이스
+  # 템플릿 임포트 / 호스트 등록 / 알림 설정 등 GUI 작업에 사용
+  # Grafana Zabbix 데이터소스가 이 컨테이너의 API 엔드포인트를 호출
+  # ---------------------------------------------------------------------------
+  zabbix-web:
+    image: zabbix/zabbix-web-nginx-pgsql:7.0-alpine-latest
+    container_name: zabbix-web
+    environment:
+      ZBX_SERVER_HOST: zabbix-server
+      DB_SERVER_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      PHP_TZ: Asia/Seoul
+    ports:
+      - "8080:8080"
+    depends_on:
+      - postgres
+      - zabbix-server
+    restart: unless-stopped
+    networks:
+      - zabbix-net
+
+
+  # ---------------------------------------------------------------------------
+  # Grafana
+  #
+  # alexanderzobnin-zabbix-app 플러그인으로 Zabbix API 연동
+  # TIG 프로젝트(포트 3000)와 동시 운용 가능하도록 포트 3001 사용
+  #
+  # 자동 프로비저닝:
+  #   - grafana/provisioning/datasources/zabbix.yml  : Zabbix 데이터소스
+  #   - grafana/provisioning/dashboards/dashboard.yml : 대시보드 자동 로드
+  #   - grafana/provisioning/plugins/zabbix.yml       : 플러그인 활성화
+  # ---------------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: zabbix-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_SECURITY_SECRET_KEY: ${GRAFANA_SECRET_KEY}
+      # alexanderzobnin-zabbix-app 플러그인 자동 설치
+      GF_INSTALL_PLUGINS: alexanderzobnin-zabbix-app
+      # Zabbix 데이터소스 프로비저닝에서 참조 (환경변수 치환)
+      ZABBIX_WEB_USER: ${ZABBIX_WEB_USER}
+      ZABBIX_WEB_PASSWORD: ${ZABBIX_WEB_PASSWORD}
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
+    ports:
+      - "3001:3000"
+    depends_on:
+      - zabbix-web
+    restart: unless-stopped
+    networks:
+      - zabbix-net
+
+
+# =============================================================================
+# 볼륨 정의
+# =============================================================================
+volumes:
+  postgres_data:
+  zabbix_server_data:
+  grafana_data:
+
+
+# =============================================================================
+# 네트워크 정의
+# =============================================================================
+networks:
+  zabbix-net:
+    driver: bridge
